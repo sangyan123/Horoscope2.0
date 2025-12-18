@@ -1,0 +1,8 @@
+{
+  "name": "Zi Wei Mystic Fortune",
+  "description": "A mystical fortune-telling application combining Zi Wei Dou Shu astrology with AI physiognomy and aura visualization.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ]
+}
