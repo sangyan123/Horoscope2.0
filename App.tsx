@@ -1,8 +1,26 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import StarBackground from './components/StarBackground';
 import ChatWidget from './components/ChatWidget';
+import FortuneReport from './components/FortuneReport';
+import HistoryList from './components/HistoryList';
 import { UserInput, ViewState, FortuneResult } from './types';
 import { fileToGenerativePart, generateFortune, generateAuraImage } from './services/geminiService';
+import { toFriendlyError } from './services/errors';
+import { IS_MOCK, mockFortune, mockAuraImage } from './services/mock';
+import {
+  HistoryRecord,
+  deleteRecord,
+  formatRecordDate,
+  loadHistory,
+  newRecordId,
+  saveRecord,
+  clearHistory,
+} from './services/history';
+import { buildShareCard, toThumbnailDataUrl } from './services/shareCard';
+
+// Inlined at build time by vite.config.ts — empty means the whole flow will fail.
+// Mock mode doesn't touch the API, so the warning would be noise there.
+const API_KEY_MISSING = !IS_MOCK && !process.env.API_KEY;
 
 const ZODIAC_SIGNS = [
   { value: 'Aries', label: 'Aries (白羊座)' },
@@ -19,6 +37,28 @@ const ZODIAC_SIGNS = [
   { value: 'Pisces', label: 'Pisces (双鱼座)' },
 ];
 
+const ShareButton: React.FC<{ busy: boolean; onClick: () => void; label?: string }> = ({
+  busy,
+  onClick,
+  label = 'Share card',
+}) => (
+  <button
+    onClick={onClick}
+    disabled={busy}
+    className="bg-gradient-to-r from-amber-400 to-orange-400 hover:from-amber-300 hover:to-orange-300 text-slate-900 font-bold px-6 py-3 rounded-full shadow-lg shadow-amber-500/20 transition-all flex items-center gap-2 disabled:opacity-60 disabled:cursor-wait"
+  >
+    <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth={2}
+        d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z"
+      />
+    </svg>
+    {busy ? 'Rendering…' : label}
+  </button>
+);
+
 function App() {
   const [viewState, setViewState] = useState<ViewState>(ViewState.HOME);
   const [formData, setFormData] = useState<UserInput>({
@@ -26,12 +66,21 @@ function App() {
     birthDate: '',
     birthTime: '',
     zodiac: 'Aries',
-    image: null,
-    imageBase64: null,
+    photo: null,
   });
   const [result, setResult] = useState<FortuneResult | null>(null);
   const [auraImageUrl, setAuraImageUrl] = useState<string | null>(null);
   const [loadingMessage, setLoadingMessage] = useState('Consulting the stars...');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [photoError, setPhotoError] = useState<string | null>(null);
+  const [isPhotoProcessing, setIsPhotoProcessing] = useState(false);
+  const [history, setHistory] = useState<HistoryRecord[]>(() => loadHistory());
+  const [currentRecord, setCurrentRecord] = useState<HistoryRecord | null>(null);
+  const [selectedRecord, setSelectedRecord] = useState<HistoryRecord | null>(null);
+  const [isSharing, setIsSharing] = useState(false);
+  const [shareError, setShareError] = useState<string | null>(null);
+  // A ref, not state: double-click fires two submits before React re-renders.
+  const submittingRef = useRef(false);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
     const { name, value } = e.target;
@@ -39,70 +88,209 @@ function App() {
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      const file = e.target.files[0];
-      try {
-        const base64 = await fileToGenerativePart(file);
-        setFormData(prev => ({ ...prev, image: file, imageBase64: base64 }));
-      } catch (err) {
-        console.error("Error processing image", err);
-      }
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setPhotoError(null);
+    setIsPhotoProcessing(true);
+    try {
+      const photo = await fileToGenerativePart(file);
+      setFormData(prev => ({ ...prev, photo }));
+    } catch (err) {
+      console.error("Error processing image", err);
+      setPhotoError(err instanceof Error ? err.message : 'Could not process that image.');
+      setFormData(prev => ({ ...prev, photo: null }));
+    } finally {
+      setIsPhotoProcessing(false);
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  /** Persist the reading without blocking the reveal — a slow thumbnail must not delay RESULTS. */
+  const persistReading = (fortune: FortuneResult, aura: string | null) => {
+    const base: HistoryRecord = {
+      id: newRecordId(),
+      createdAt: Date.now(),
+      input: {
+        name: formData.name,
+        birthDate: formData.birthDate,
+        birthTime: formData.birthTime,
+        zodiac: formData.zodiac,
+      },
+      result: fortune,
+      auraThumb: null,
+    };
+
+    void (async () => {
+      let record = base;
+      if (aura) {
+        const thumb = await toThumbnailDataUrl(aura);
+        if (thumb) record = { ...base, auraThumb: thumb };
+      }
+      setCurrentRecord(record);
+      setHistory(saveRecord(record));
+    })();
+  };
+
+  const runAnalysis = async () => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setErrorMessage(null);
+    setShareError(null);
     setViewState(ViewState.ANALYZING);
 
     try {
       // 1. Get Fortune and Physiognomy
       setLoadingMessage("Reading the celestial alignment...");
-      const fortuneData = await generateFortune(
-        formData.name,
-        formData.birthDate,
-        formData.birthTime,
-        formData.zodiac,
-        formData.imageBase64
-      );
+      const fortuneData = IS_MOCK
+        ? await mockFortune()
+        : await generateFortune(
+            formData.name,
+            formData.birthDate,
+            formData.birthTime,
+            formData.zodiac,
+            formData.photo
+          );
       setResult(fortuneData);
 
       // 2. Generate Aura Image based on result
       setLoadingMessage("Manifesting your aura visualization...");
-      const auraImage = await generateAuraImage(
-        fortuneData.personalityColor.colorName,
-        fortuneData.personalityColor.meaning
-      );
+      const auraImage = IS_MOCK
+        ? await mockAuraImage(fortuneData.personalityColor.hexCode)
+        : await generateAuraImage(
+            fortuneData.personalityColor.colorName,
+            fortuneData.personalityColor.meaning
+          );
       setAuraImageUrl(auraImage);
 
       setViewState(ViewState.RESULTS);
+      persistReading(fortuneData, auraImage);
     } catch (error) {
       console.error(error);
-      setLoadingMessage("The stars are cloudy today. Please try again.");
-      setTimeout(() => setViewState(ViewState.HOME), 3000);
+      setErrorMessage(toFriendlyError(error));
+      setViewState(ViewState.ERROR);
+    } finally {
+      submittingRef.current = false;
     }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void runAnalysis();
   };
 
   const handleReset = () => {
     setViewState(ViewState.HOME);
     setResult(null);
     setAuraImageUrl(null);
+    setCurrentRecord(null);
+    setErrorMessage(null);
+    setPhotoError(null);
     setFormData({
       name: '',
       birthDate: '',
       birthTime: '',
       zodiac: 'Aries',
-      image: null,
-      imageBase64: null
+      photo: null
     });
+  };
+
+  const openHistory = () => {
+    // Re-read so a second tab's writes show up.
+    setHistory(loadHistory());
+    setViewState(ViewState.HISTORY);
+  };
+
+  const openDetail = (record: HistoryRecord) => {
+    setSelectedRecord(record);
+    setShareError(null);
+    setViewState(ViewState.DETAIL);
+  };
+
+  const handleDeleteRecord = (id: string) => {
+    setHistory(deleteRecord(id));
+    if (selectedRecord?.id === id) {
+      setSelectedRecord(null);
+      setViewState(ViewState.HISTORY);
+    }
+    if (currentRecord?.id === id) setCurrentRecord(null);
+  };
+
+  const handleClearHistory = () => {
+    setHistory(clearHistory());
+    setSelectedRecord(null);
+    setCurrentRecord(null);
+  };
+
+  const handleShare = async (record: HistoryRecord) => {
+    setIsSharing(true);
+    setShareError(null);
+
+    const slug = (record.input.name || 'reading').replace(/[^\w\u4e00-\u9fff-]+/g, '-').toLowerCase();
+    const fileName = `ziwei-${slug}.jpg`;
+
+    const download = (blob: Blob) => {
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = fileName;
+      link.click();
+      URL.revokeObjectURL(url);
+    };
+
+    try {
+      const blob = await buildShareCard(record);
+      const file = new File([blob], fileName, { type: 'image/jpeg' });
+
+      if (typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({
+            files: [file],
+            title: 'Zi Wei Mystic',
+            text: `${record.input.name || 'My'} destiny report`,
+          });
+          return;
+        } catch (error) {
+          // Dismissing the native sheet is not a failure — and not a reason to download.
+          if ((error as Error)?.name === 'AbortError') return;
+          // NotAllowedError (no user gesture, blocked by policy) etc: fall through.
+          console.warn('System share unavailable, downloading the card instead.', error);
+        }
+      }
+
+      download(blob);
+    } catch (error) {
+      console.error('Share failed', error);
+      setShareError('Could not build the share card. Please try again.');
+    } finally {
+      setIsSharing(false);
+    }
   };
 
   return (
     <div className="min-h-screen text-gray-100 font-sans relative flex flex-col items-center justify-center p-4">
       <StarBackground />
-      
+
+      {IS_MOCK && (
+        <div className="fixed top-5 left-5 z-40 rounded-full border border-amber-400/50 bg-amber-500/15 px-3 py-1.5 text-[11px] font-bold tracking-wider text-amber-200 backdrop-blur">
+          MOCK DATA
+        </div>
+      )}
+
+      {viewState !== ViewState.HISTORY && viewState !== ViewState.ANALYZING && (
+        <button
+          onClick={openHistory}
+          className="fixed top-5 right-5 z-40 flex items-center gap-2 rounded-full border border-indigo-500/40 bg-slate-900/70 backdrop-blur px-4 py-2 text-xs text-indigo-300 hover:text-white hover:border-indigo-400 transition-all"
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+          </svg>
+          History{history.length > 0 ? ` (${history.length})` : ''}
+        </button>
+      )}
+
       {/* Content Container */}
       <div className="relative z-10 w-full max-w-4xl">
-        
+
         {/* Header */}
         <header className="text-center mb-10 animate-[fadeIn_1s_ease-out]">
           <h1 className="text-4xl md:text-6xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-amber-200 via-yellow-100 to-amber-200 drop-shadow-[0_0_10px_rgba(251,191,36,0.3)]">
@@ -114,6 +302,15 @@ function App() {
         </header>
 
         {viewState === ViewState.HOME && (
+          <>
+          {API_KEY_MISSING && (
+            <div className="max-w-lg mx-auto mb-4 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+              <strong className="font-bold">No API key detected.</strong>{' '}
+              Add <code className="font-mono text-amber-100">API_KEY=your_key</code> to{' '}
+              <code className="font-mono text-amber-100">.env</code> and restart the dev server —
+              nothing below will work until you do.
+            </div>
+          )}
           <form onSubmit={handleSubmit} className="bg-slate-900/60 backdrop-blur-xl border border-white/10 p-8 rounded-3xl shadow-2xl max-w-lg mx-auto transform transition-all hover:border-indigo-500/30">
             <div className="space-y-6">
               
@@ -182,9 +379,29 @@ function App() {
                     type="file" 
                     accept="image/*"
                     onChange={handleFileChange}
-                    className="w-full text-sm text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-indigo-600 file:text-white hover:file:bg-indigo-500 cursor-pointer"
+                    disabled={isPhotoProcessing}
+                    className="w-full text-sm text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-indigo-600 file:text-white hover:file:bg-indigo-500 cursor-pointer disabled:opacity-50 disabled:cursor-wait"
                   />
                 </div>
+
+                {isPhotoProcessing && (
+                  <p className="text-xs text-indigo-300 mt-2">Processing photo…</p>
+                )}
+
+                {photoError && (
+                  <p className="text-xs text-rose-300 mt-2">{photoError}</p>
+                )}
+
+                {formData.photo && !isPhotoProcessing && !photoError && (
+                  <div className="flex items-center gap-3 mt-3">
+                    <img
+                      src={`data:${formData.photo.mimeType};base64,${formData.photo.data}`}
+                      alt="Uploaded photo preview"
+                      className="w-12 h-12 rounded-lg object-cover border border-white/15"
+                    />
+                    <span className="text-xs text-emerald-300">Photo ready · scaled to 1024px</span>
+                  </div>
+                )}
               </div>
 
               <button 
@@ -196,6 +413,7 @@ function App() {
               </button>
             </div>
           </form>
+          </>
         )}
 
         {viewState === ViewState.ANALYZING && (
@@ -211,85 +429,38 @@ function App() {
           </div>
         )}
 
+        {viewState === ViewState.ERROR && (
+          <div className="max-w-lg mx-auto bg-slate-900/70 backdrop-blur-xl border border-rose-500/30 p-8 rounded-3xl shadow-2xl text-center">
+            <div className="text-5xl mb-4">🌫️</div>
+            <h2 className="text-2xl font-serif text-rose-200 mb-3">The stars are cloudy</h2>
+            <p className="text-indigo-200 text-sm leading-relaxed mb-6">{errorMessage}</p>
+            <div className="flex flex-col sm:flex-row gap-3 justify-center">
+              <button
+                onClick={() => void runAnalysis()}
+                className="bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white font-bold px-6 py-3 rounded-xl shadow-lg shadow-indigo-500/30 transition-all"
+              >
+                Try again
+              </button>
+              <button
+                onClick={handleReset}
+                className="bg-transparent border border-indigo-500/50 hover:bg-indigo-900/30 text-indigo-300 px-6 py-3 rounded-xl transition-all"
+              >
+                Start over
+              </button>
+            </div>
+            <p className="text-xs text-indigo-400/60 mt-6">Technical details are in the browser console.</p>
+          </div>
+        )}
+
         {viewState === ViewState.RESULTS && result && (
-          <div className="space-y-8 pb-20 animate-[fadeIn_1s_ease-out]">
-            
-            {/* Top Cards: Aura & Summary */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              
-              {/* Aura Image Card */}
-              <div className="md:col-span-1 bg-slate-900/60 backdrop-blur-md rounded-3xl overflow-hidden border border-white/10 p-2 shadow-2xl">
-                {auraImageUrl ? (
-                   <img src={auraImageUrl} alt="Personality Aura" className="w-full h-auto aspect-square rounded-2xl object-cover hover:scale-105 transition-transform duration-700" />
-                ) : (
-                  <div className="w-full h-full bg-slate-800 flex items-center justify-center">Loading Aura...</div>
-                )}
-                <div className="p-4 text-center">
-                  <h3 className="text-amber-200 font-bold text-xl uppercase tracking-widest">{result.personalityColor.colorName}</h3>
-                  <div className="flex items-center justify-center gap-2 mt-2">
-                    <div className="w-6 h-6 rounded-full border border-white/20" style={{backgroundColor: result.personalityColor.hexCode}}></div>
-                    <span className="text-sm text-indigo-200 font-mono">{result.personalityColor.hexCode}</span>
-                  </div>
-                  <p className="text-xs text-indigo-300 mt-2 italic">"{result.personalityColor.meaning}"</p>
-                </div>
-              </div>
+          <div className="pb-20">
+            <FortuneReport result={result} auraImageUrl={auraImageUrl} />
 
-              {/* Zi Wei Summary */}
-              <div className="md:col-span-2 bg-slate-900/60 backdrop-blur-md rounded-3xl p-8 border border-white/10 shadow-2xl flex flex-col justify-center">
-                <h2 className="text-3xl font-serif text-transparent bg-clip-text bg-gradient-to-r from-purple-200 to-indigo-200 mb-4">
-                  The Stars Speak
-                </h2>
-                <p className="text-lg text-indigo-100 leading-relaxed">
-                  {result.ziWeiSummary}
-                </p>
-                <div className="mt-6 p-4 bg-indigo-900/30 rounded-xl border border-indigo-500/20">
-                  <h4 className="text-amber-200 font-bold mb-2">Current Year Fortune</h4>
-                  <p className="text-indigo-200 text-sm">{result.currentYearFortune}</p>
-                </div>
-              </div>
-            </div>
-
-            {/* Physiognomy Section */}
-            <div className="bg-slate-900/60 backdrop-blur-md rounded-3xl p-8 border border-white/10 shadow-2xl">
-              <h3 className="text-2xl font-serif text-amber-100 mb-6 flex items-center gap-2">
-                <span className="text-3xl">👺</span> Physiognomy Analysis
-              </h3>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                <div className="bg-white/5 p-6 rounded-2xl hover:bg-white/10 transition-colors">
-                  <h4 className="text-indigo-300 font-bold mb-2 uppercase text-xs tracking-wider">Face Shape</h4>
-                  <p className="text-gray-300 text-sm">{result.physiognomyAnalysis.face}</p>
-                </div>
-                <div className="bg-white/5 p-6 rounded-2xl hover:bg-white/10 transition-colors">
-                  <h4 className="text-indigo-300 font-bold mb-2 uppercase text-xs tracking-wider">Ears</h4>
-                  <p className="text-gray-300 text-sm">{result.physiognomyAnalysis.ears}</p>
-                </div>
-                <div className="bg-white/5 p-6 rounded-2xl hover:bg-white/10 transition-colors">
-                  <h4 className="text-indigo-300 font-bold mb-2 uppercase text-xs tracking-wider">Moles & Marks</h4>
-                  <p className="text-gray-300 text-sm">{result.physiognomyAnalysis.moles}</p>
-                </div>
-              </div>
-            </div>
-
-            {/* Future Timeline */}
-            <div className="bg-slate-900/60 backdrop-blur-md rounded-3xl p-8 border border-white/10 shadow-2xl">
-               <h3 className="text-2xl font-serif text-amber-100 mb-6 flex items-center gap-2">
-                <span className="text-3xl">⏳</span> Future Milestones
-              </h3>
-              <div className="relative border-l-2 border-indigo-500/30 ml-4 space-y-8">
-                {result.futureMilestones.map((milestone, idx) => (
-                  <div key={idx} className="relative pl-8">
-                    <div className="absolute -left-[9px] top-0 w-4 h-4 bg-indigo-500 rounded-full shadow-[0_0_10px_rgba(99,102,241,0.5)]"></div>
-                    <h4 className="text-xl font-bold text-white mb-1">{milestone.year}</h4>
-                    <h5 className="text-amber-200 font-serif mb-2">{milestone.event}</h5>
-                    <p className="text-indigo-200 text-sm leading-relaxed">{milestone.description}</p>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* Back Button */}
-            <div className="flex justify-center pt-8">
-              <button 
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-8">
+              {currentRecord && (
+                <ShareButton busy={isSharing} onClick={() => void handleShare(currentRecord)} />
+              )}
+              <button
                 onClick={handleReset}
                 className="bg-transparent border border-indigo-500/50 hover:bg-indigo-900/30 text-indigo-300 px-8 py-3 rounded-full transition-all flex items-center gap-2"
               >
@@ -299,6 +470,49 @@ function App() {
                 Read Another Destiny
               </button>
             </div>
+
+            {shareError && (
+              <p className="text-center text-xs text-rose-300 mt-3">{shareError}</p>
+            )}
+          </div>
+        )}
+
+        {viewState === ViewState.HISTORY && (
+          <HistoryList
+            records={history}
+            onOpen={openDetail}
+            onDelete={handleDeleteRecord}
+            onClear={handleClearHistory}
+            onBack={() => setViewState(ViewState.HOME)}
+          />
+        )}
+
+        {viewState === ViewState.DETAIL && selectedRecord && (
+          <div className="pb-20">
+            <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
+              <button
+                onClick={openHistory}
+                className="text-sm text-indigo-300 hover:text-white border border-indigo-500/40 hover:border-indigo-400 rounded-full px-5 py-2 transition-all flex items-center gap-2"
+              >
+                <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 19l-7-7m0 0l7-7m-7 7h18" />
+                </svg>
+                Back to history
+              </button>
+
+              <div className="flex items-center gap-3">
+                {shareError && <span className="text-xs text-rose-300">{shareError}</span>}
+                <ShareButton busy={isSharing} onClick={() => void handleShare(selectedRecord)} />
+              </div>
+            </div>
+
+            <p className="text-xs text-indigo-400/70 mb-6">
+              {selectedRecord.input.name || 'Unknown Seeker'} · {selectedRecord.input.birthDate}{' '}
+              {selectedRecord.input.birthTime} · {selectedRecord.input.zodiac} ·{' '}
+              {formatRecordDate(selectedRecord.createdAt)}
+            </p>
+
+            <FortuneReport result={selectedRecord.result} auraImageUrl={selectedRecord.auraThumb} />
           </div>
         )}
       </div>

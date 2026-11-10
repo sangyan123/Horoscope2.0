@@ -1,51 +1,116 @@
 import { GoogleGenAI, Type } from "@google/genai";
-import { FortuneResult } from "../types";
+import { FortuneResult, ImagePart } from "../types";
 
-const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+// Lazily constructed: importing this module in mock mode must not build a client
+// (it logs "API key should be set" to the console and looks like an error).
+let client: GoogleGenAI | null = null;
+const getClient = (): GoogleGenAI => {
+  if (!client) client = new GoogleGenAI({ apiKey: process.env.API_KEY });
+  return client;
+};
 
-// Helper to convert file to base64
-export const fileToGenerativePart = async (file: File): Promise<string> => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const base64String = reader.result as string;
-      // Remove the data URL prefix (e.g., "data:image/jpeg;base64,")
-      const base64Data = base64String.split(',')[1];
-      resolve(base64Data);
+/**
+ * Vision model for physiognomy. Must be a TEXT model that accepts image input —
+ * image-GENERATION models (gemini-*-image) return no usable text here.
+ */
+const FACE_ANALYSIS_MODEL = 'gemini-2.5-flash';
+
+/** Sentinels injected into the fortune prompt so the model stops inventing features. */
+const NO_PHOTO = 'NO_PHOTO_PROVIDED';
+const ANALYSIS_FAILED = 'IMAGE_ANALYSIS_FAILED';
+
+/** Longest edge after downscaling — the model doesn't need more, uploads shrink 5-10x. */
+const MAX_IMAGE_EDGE = 1024;
+const JPEG_QUALITY = 0.85;
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+
+const loadImage = (file: File): Promise<HTMLImageElement> =>
+  new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    // Decoding through <img> applies EXIF orientation; canvas alone ignores it,
+    // which would rotate half the phone photos taken in portrait.
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
     };
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Could not decode that image. Try a JPEG or PNG.'));
+    };
+    img.src = url;
   });
+
+/**
+ * Downscale and re-encode the uploaded photo, then return the raw base64 payload
+ * (no `data:` prefix). Uploading a 12MP original both wastes memory and slows
+ * the request for no accuracy gain.
+ */
+export const fileToGenerativePart = async (file: File): Promise<ImagePart> => {
+  if (!file.type.startsWith('image/')) {
+    throw new Error('That file is not an image.');
+  }
+  if (file.size > MAX_UPLOAD_BYTES) {
+    throw new Error('Image is larger than 15 MB. Pick a smaller one.');
+  }
+
+  const img = await loadImage(file);
+  const longestEdge = Math.max(img.naturalWidth, img.naturalHeight) || 1;
+  const scale = Math.min(1, MAX_IMAGE_EDGE / longestEdge);
+  const width = Math.max(1, Math.round(img.naturalWidth * scale));
+  const height = Math.max(1, Math.round(img.naturalHeight * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas is unavailable in this browser.');
+
+  // JPEG has no alpha channel — paint white first so transparent PNGs don't go black.
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, width, height);
+  ctx.drawImage(img, 0, 0, width, height);
+
+  const match = /^data:([^;]+);base64,(.*)$/.exec(canvas.toDataURL('image/jpeg', JPEG_QUALITY));
+  if (!match) throw new Error('Could not encode that image.');
+
+  return { mimeType: match[1], data: match[2] };
 };
 
 /**
  * Step 1: Analyze the face image (Physiognomy)
- * Uses gemini-2.5-flash-image for efficient vision analysis.
+ * Uses a text vision model so the result is descriptive prose we can feed forward.
  */
-async function analyzeFaceImage(base64Image: string | null): Promise<string> {
-  if (!base64Image) return "No image provided by user. Skip physiognomy details.";
+async function analyzeFaceImage(photo: ImagePart | null): Promise<string> {
+  if (!photo) return NO_PHOTO;
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash-image',
+    const response = await getClient().models.generateContent({
+      model: FACE_ANALYSIS_MODEL,
       contents: {
         parts: [
           {
             inlineData: {
-              mimeType: 'image/jpeg', // Assuming jpeg/png, standard base64
-              data: base64Image
-            }
+              mimeType: photo.mimeType,
+              data: photo.data,
+            },
           },
           {
-            text: "Analyze this face/ear image for Chinese Physiognomy (Face Reading). Describe the facial structure, ear shape, and any visible moles. Be mystical and interpretive."
+            text: "Analyze this face/ear image for Chinese Physiognomy (Face Reading). Describe the facial structure, ear shape, and any clearly visible moles. Only describe what you can actually see. Be mystical and interpretive."
           }
         ]
       }
     });
-    return response.text || "Could not analyze image.";
+
+    const text = response.text?.trim();
+    if (!text) {
+      console.warn("Face analysis returned no text — physiognomy will be marked unavailable.");
+      return ANALYSIS_FAILED;
+    }
+    return text;
   } catch (error) {
     console.error("Face analysis error:", error);
-    return "Error analyzing face image.";
+    return ANALYSIS_FAILED;
   }
 }
 
@@ -58,11 +123,11 @@ export async function generateFortune(
   birthDate: string,
   birthTime: string,
   zodiac: string,
-  base64Image: string | null
+  photo: ImagePart | null
 ): Promise<FortuneResult> {
   
   // 1. First, get the visual analysis if image exists
-  const visualAnalysis = await analyzeFaceImage(base64Image);
+  const visualAnalysis = await analyzeFaceImage(photo);
 
   // 2. Generate the structured fortune
   const prompt = `
@@ -83,13 +148,16 @@ export async function generateFortune(
     2. Predict the current year's fortune.
     3. Predict 3 future key milestones (years and events).
     4. Provide the physiognomy analysis based on the visual input description provided above. Focus on Face, Ears, and Moles.
+       If the visual analysis above is exactly "${NO_PHOTO}", set face/ears/moles to "No photo provided, so no physiognomy reading was made."
+       If it is exactly "${ANALYSIS_FAILED}", set face/ears/moles to "The photo could not be analyzed, so no physiognomy reading was made."
+       Never invent facial features that were not described.
     5. Determine a 'Personality Color' (Hex code and name) that represents their aura.
     6. A short Zi Wei Summary.
 
     Return ONLY valid JSON.
   `;
 
-  const response = await ai.models.generateContent({
+  const response = await getClient().models.generateContent({
     model: 'gemini-3-pro-preview',
     contents: prompt,
     config: {
@@ -144,7 +212,7 @@ export async function generateAuraImage(colorName: string, meaning: string): Pro
   try {
     const prompt = `Abstract mystical art representing the spiritual aura color: ${colorName}. ${meaning}. High quality, 4k, ethereal, stars, nebula, deep emotion, cinematic lighting.`;
     
-    const response = await ai.models.generateContent({
+    const response = await getClient().models.generateContent({
       model: 'gemini-3-pro-image-preview',
       contents: {
         parts: [{ text: prompt }]
@@ -173,7 +241,7 @@ export async function generateAuraImage(colorName: string, meaning: string): Pro
  * Chatbot functionality
  */
 export const createChatSession = () => {
-  return ai.chats.create({
+  return getClient().chats.create({
     model: 'gemini-3-pro-preview',
     config: {
       systemInstruction: "You are a mystical fortune teller AI specialized in Zi Wei Dou Shu and Tarot. Speak in a mysterious, wise, yet helpful tone. Keep answers concise but profound.",

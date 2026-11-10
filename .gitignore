@@ -68,3 +68,10 @@ build
 # misc
 .DS_Store
 .vscode
+
+# WorkBuddy project data (agent notes, not project source)
+.workbuddy/
+
+# Dev-only screenshots — large binaries, regenerable from the app
+dev/*.png
+dev/*.jpg

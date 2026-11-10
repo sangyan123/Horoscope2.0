@@ -1,7 +1,8 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { ChatMessage } from '../types';
 import { createChatSession } from '../services/geminiService';
-import { Chat, GenerateContentResponse } from '@google/genai';
+import { IS_MOCK, mockChatReply } from '../services/mock';
+import { Chat } from '@google/genai';
 
 const ChatWidget: React.FC = () => {
   const [isOpen, setIsOpen] = useState(false);
@@ -14,6 +15,7 @@ const ChatWidget: React.FC = () => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (IS_MOCK) return;
     chatSessionRef.current = createChatSession();
   }, []);
 
@@ -22,7 +24,8 @@ const ChatWidget: React.FC = () => {
   }, [messages]);
 
   const handleSend = async () => {
-    if (!input.trim() || !chatSessionRef.current) return;
+    if (!input.trim()) return;
+    if (!IS_MOCK && !chatSessionRef.current) return;
 
     const userMsg: ChatMessage = { role: 'user', text: input };
     setMessages(prev => [...prev, userMsg]);
@@ -30,11 +33,13 @@ const ChatWidget: React.FC = () => {
     setIsTyping(true);
 
     try {
-      const result: GenerateContentResponse = await chatSessionRef.current.sendMessage({ message: userMsg.text });
-      const text = result.text || " The stars are silent right now...";
-      
+      const text = IS_MOCK
+        ? await mockChatReply()
+        : (await chatSessionRef.current!.sendMessage({ message: userMsg.text })).text ||
+          ' The stars are silent right now...';
+
       setMessages(prev => [...prev, { role: 'model', text }]);
-    } catch (error) {
+    } catch {
       setMessages(prev => [...prev, { role: 'model', text: "The cosmic connection was interrupted." }]);
     } finally {
       setIsTyping(false);
@@ -78,9 +83,9 @@ const ChatWidget: React.FC = () => {
             {isTyping && (
               <div className="flex justify-start">
                 <div className="bg-white/10 text-indigo-100 p-3 rounded-lg rounded-tl-none border border-white/5 flex gap-1 items-center">
+                  <span className="w-2 h-2 bg-indigo-400 rounded-full animate-bounce [animation-delay:-300ms]"></span>
+                  <span className="w-2 h-2 bg-indigo-400 rounded-full animate-bounce [animation-delay:-150ms]"></span>
                   <span className="w-2 h-2 bg-indigo-400 rounded-full animate-bounce"></span>
-                  <span className="w-2 h-2 bg-indigo-400 rounded-full animate-bounce delay-100"></span>
-                  <span className="w-2 h-2 bg-indigo-400 rounded-full animate-bounce delay-200"></span>
                 </div>
               </div>
             )}
